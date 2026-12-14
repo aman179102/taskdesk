@@ -143,35 +143,39 @@ func makeKey() -> Key {
   return Key(publicKey: pub, blob: k.dataRepresentation, bound: false)
 }
 
-func dialog(_ title: String, _ info: String, buttons: [String]) -> Int {
+/// Formats the request into a concise reason for macOS's native Touch ID sheet (macOS prefixes "<App> is trying to ").
+func touchReason(_ title: String, _ info: String, fallback: String) -> String {
+  var head = title.trimmingCharacters(in: .whitespacesAndNewlines)
+  if head.hasPrefix("Taskdesk: ") { head = String(head.dropFirst("Taskdesk: ".count)) }
+  if head.hasSuffix("?") { head = String(head.dropLast()) }
+  if let first = head.first { head = first.lowercased() + String(head.dropFirst()) }
+  let summary = head.isEmpty ? fallback : "approve \(head)"
+  let lines = info
+    .split(separator: "\n", omittingEmptySubsequences: true)
+    .map { $0.trimmingCharacters(in: .whitespaces) }
+    .filter { !$0.isEmpty }
+    .prefix(4)
+  let detail = lines.joined(separator: "\n")
+  let full = detail.isEmpty ? summary : "\(summary)\n\n\(detail)"
+  return full.count > 420 ? String(full.prefix(419)) + "…" : full
+}
+
+/// Shows macOS's native Touch ID (or Mac password) sheet directly — no extra pre-dialog click.
+/// Returns the authenticated LAContext on success, or nil on Deny / Cancel / failure.
+func approve(_ title: String, _ info: String, fallback: String, cancelTitle: String = "Deny") -> LAContext? {
   let app = NSApplication.shared
   app.setActivationPolicy(.accessory)
   app.activate(ignoringOtherApps: true)
-  let alert = NSAlert()
-  alert.messageText = title
-  alert.informativeText = info.count > 1500 ? String(info.prefix(1500)) + "…" : info
-  alert.alertStyle = .warning
-  for b in buttons { alert.addButton(withTitle: b) }
-  alert.window.level = .floating
-  return alert.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
-}
-
-/// The approve dialog, then Touch ID (or the Mac's password); the LAContext that passed, nil for a no.
-/// macOS's own sheet has no way back from "Use Password…" to Touch ID, so its Cancel brings the dialog back:
-/// "Approve with Touch ID" again asks for the finger, "Deny" really denies.
-func approve(_ title: String, _ info: String, reason: String) -> LAContext? {
-  while true {
-    guard dialog(title, info, buttons: ["Approve with Touch ID", "Deny"]) == 0 else { return nil }
-    let ctx = LAContext()
-    ctx.localizedReason = reason
-    var result: (ok: Bool, error: Error?)?
-    ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, error in
-      DispatchQueue.main.async { result = (ok, error) }
-    }
-    while result == nil { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
-    if result?.ok == true { return ctx }
-    guard (result?.error as? LAError)?.code == .userCancel else { return nil }
+  let reason = touchReason(title, info, fallback: fallback)
+  let ctx = LAContext()
+  ctx.localizedReason = reason
+  ctx.localizedCancelTitle = cancelTitle
+  var result: (ok: Bool, error: Error?)?
+  ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, error in
+    DispatchQueue.main.async { result = (ok, error) }
   }
+  while result == nil { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+  return result?.ok == true ? ctx : nil
 }
 
 switch cmd {
@@ -196,8 +200,8 @@ case "open":
   guard purpose == "release" || purpose == "keep" else { fail("Bad purpose.") }
   guard let k = readKey() else { fail("This computer has no logins key: set it up in Taskdesk (Settings › Passwords and keys › Your devices › Computers).") }
   let blob = k.blob
-  let reason = purpose == "keep" ? "give your linked phone these Taskdesk vaults" : "approve this website login for a Taskdesk agent"
-  guard let ctx = approve(req.title, req.info, reason: reason) else { emit(["ok": false]); exit(0) }
+  let fallback = purpose == "keep" ? "give your linked phone these Taskdesk vaults" : "approve this request for a Taskdesk agent"
+  guard let ctx = approve(req.title, req.info, fallback: fallback, cancelTitle: purpose == "keep" ? "Cancel" : "Deny") else { emit(["ok": false]); exit(0) }
   guard let priv = try? SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: blob, authenticationContext: ctx) else { fail("The Secure Enclave key did not open.") }
   var tokens: [String: String] = [:]
   for (vault, s) in req.sealed {
@@ -220,7 +224,7 @@ case "confirm":
   struct Ask: Decodable { var title: String; var info: String }
   let input = FileHandle.standardInput.readDataToEndOfFile()
   guard input.count < 200_000, let ask = try? JSONDecoder().decode(Ask.self, from: input) else { fail("Bad request.") }
-  emit(["ok": approve(ask.title, ask.info, reason: "approve this for a Taskdesk agent") != nil])
+  emit(["ok": approve(ask.title, ask.info, fallback: "approve this for a Taskdesk agent") != nil])
 
 case "token-put", "token-get", "token-del":
   struct T: Decodable { var name: String; var token: String? }

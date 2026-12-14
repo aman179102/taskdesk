@@ -46,40 +46,33 @@ let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 app.activate(ignoringOtherApps: true)
 
-let alert = NSAlert()
-alert.messageText = title
-alert.informativeText = info.count > 900 ? String(info.prefix(900)) + "…" : info
-alert.alertStyle = .warning
-alert.addButton(withTitle: confirm ?? "Approve with Touch ID")
-alert.addButton(withTitle: confirm == nil ? "Deny" : "Cancel")
-var popup: NSPopUpButton?
-if confirm == nil {
-  let row = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 28))
-  let label = NSTextField(labelWithString: "Approval lasts")
-  label.frame = NSRect(x: 0, y: 4, width: 110, height: 20)
-  let p = NSPopUpButton(frame: NSRect(x: 112, y: 0, width: 180, height: 28), pullsDown: false)
-  for w in windows { p.addItem(withTitle: w.label) }
-  p.selectItem(at: windows.firstIndex { $0.minutes == window } ?? 3)
-  row.addSubview(label)
-  row.addSubview(p)
-  alert.accessoryView = row
-  popup = p
+// Show macOS's native Touch ID (or Mac password) sheet directly — no extra NSAlert click beforehand.
+let step = title.replacingOccurrences(of: "Taskdesk: ", with: "").replacingOccurrences(of: "?", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+let windowLabel = windows.first { $0.minutes == window }?.label ?? "\(window) minutes"
+let head: String
+if confirm != nil {
+  head = step.isEmpty ? "confirm this Taskdesk change" : step.prefix(1).lowercased() + String(step.dropFirst())
+} else if window == 0 {
+  head = "let the Taskdesk server run this step on this Mac"
+} else {
+  head = "open this Mac to the Taskdesk server for \(windowLabel)"
 }
-alert.window.level = .floating
+let detailLines = info
+  .split(separator: "\n", omittingEmptySubsequences: true)
+  .map { $0.trimmingCharacters(in: .whitespaces) }
+  .filter { !$0.isEmpty }
+  .prefix(4)
+let detail = detailLines.joined(separator: "\n")
+let fullReason = detail.isEmpty ? head : "\(head)\n\n\(detail)"
+let reason = fullReason.count > 420 ? String(fullReason.prefix(419)) + "…" : fullReason
 
-// Touch ID or the Mac's password. macOS's own sheet has no way back from "Use Password…" to Touch ID, so its Cancel
-// brings this dialog back: "Approve with Touch ID" again asks for the finger; "Deny" really denies.
-let step = title.replacingOccurrences(of: "Taskdesk: ", with: "").replacingOccurrences(of: "?", with: "")
-while true {
-  guard alert.runModal() == .alertFirstButtonReturn else { done(false) }
-  let minutes = popup.map { windows[max(0, $0.indexOfSelectedItem)].minutes }
-  let reason = confirm != nil ? step.prefix(1).lowercased() + String(step.dropFirst()) : minutes == 0 ? "let the Taskdesk server run this step on this Mac" : "open this Mac to the Taskdesk server for \(windows.first { $0.minutes == minutes }?.label ?? "a while")"
-  let ctx = LAContext()
-  var result: (ok: Bool, error: Error?)?
-  ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, error in
-    DispatchQueue.main.async { result = (ok, error) }
-  }
-  while result == nil { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
-  if result?.ok == true { done(true, confirm == nil ? minutes : nil) }
-  guard (result?.error as? LAError)?.code == .userCancel else { done(false) }
+let ctx = LAContext()
+ctx.localizedReason = reason
+ctx.localizedCancelTitle = confirm == nil ? "Deny" : "Cancel"
+var result: (ok: Bool, error: Error?)?
+ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, error in
+  DispatchQueue.main.async { result = (ok, error) }
 }
+while result == nil { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+if result?.ok == true { done(true, confirm == nil ? window : nil) }
+done(false)
