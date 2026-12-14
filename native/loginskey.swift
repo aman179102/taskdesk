@@ -143,21 +143,16 @@ func makeKey() -> Key {
   return Key(publicKey: pub, blob: k.dataRepresentation, bound: false)
 }
 
-/// Formats the request into a concise reason for macOS's native Touch ID sheet (macOS prefixes "<App> is trying to ").
+/// Leaves the application name to the system and keeps the request details in its authentication prompt.
 func touchReason(_ title: String, _ info: String, fallback: String) -> String {
   var head = title.trimmingCharacters(in: .whitespacesAndNewlines)
   if head.hasPrefix("Taskdesk: ") { head = String(head.dropFirst("Taskdesk: ".count)) }
   if head.hasSuffix("?") { head = String(head.dropLast()) }
   if let first = head.first { head = first.lowercased() + String(head.dropFirst()) }
-  let summary = head.isEmpty ? fallback : "approve \(head)"
-  let lines = info
-    .split(separator: "\n", omittingEmptySubsequences: true)
-    .map { $0.trimmingCharacters(in: .whitespaces) }
-    .filter { !$0.isEmpty }
-    .prefix(4)
-  let detail = lines.joined(separator: "\n")
-  let full = detail.isEmpty ? summary : "\(summary)\n\n\(detail)"
-  return full.count > 420 ? String(full.prefix(419)) + "…" : full
+  if head.hasPrefix("login for ") { head = "approve " + head }
+  let summary = head.isEmpty ? fallback : head
+  let details = info.trimmingCharacters(in: .whitespacesAndNewlines)
+  return details.isEmpty ? summary : "\(summary)\n\n\(details.prefix(1500))"
 }
 
 /// Shows macOS's native Touch ID (or Mac password) sheet directly — no extra pre-dialog click.
@@ -168,14 +163,13 @@ func approve(_ title: String, _ info: String, fallback: String, cancelTitle: Str
   app.activate(ignoringOtherApps: true)
   let reason = touchReason(title, info, fallback: fallback)
   let ctx = LAContext()
-  ctx.localizedReason = reason
   ctx.localizedCancelTitle = cancelTitle
-  var result: (ok: Bool, error: Error?)?
-  ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, error in
-    DispatchQueue.main.async { result = (ok, error) }
+  var result: Bool?
+  ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, _ in
+    DispatchQueue.main.async { result = ok }
   }
-  while result == nil { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
-  return result?.ok == true ? ctx : nil
+  while result == nil { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
+  return result == true ? ctx : nil
 }
 
 switch cmd {

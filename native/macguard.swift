@@ -4,7 +4,7 @@
 //   taskdesk-guard --title T --info I [--window M]     a Mac request: the dialog has "Approval lasts" (every time,
 //                                                      15 min … 24 h), M (minutes) preselected
 //   taskdesk-guard --title T --info I --confirm B      a step of the person here (the Mac guard on or off, forget
-//                                                      the iPhone): button B, then Touch ID; no "Approval lasts"
+//                                                      the iPhone): native confirmation with Touch ID
 //
 // Prints one JSON line: {"ok":true,"minutes":M} or {"ok":false}. The decision happens here,
 // on this Mac: the server only learns the answer, it cannot make one.
@@ -46,33 +46,42 @@ let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 app.activate(ignoringOtherApps: true)
 
-// Show macOS's native Touch ID (or Mac password) sheet directly — no extra NSAlert click beforehand.
-let step = title.replacingOccurrences(of: "Taskdesk: ", with: "").replacingOccurrences(of: "?", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-let windowLabel = windows.first { $0.minutes == window }?.label ?? "\(window) minutes"
-let head: String
 if confirm != nil {
-  head = step.isEmpty ? "confirm this Taskdesk change" : step.prefix(1).lowercased() + String(step.dropFirst())
-} else if window == 0 {
-  head = "let the Taskdesk server run this step on this Mac"
-} else {
-  head = "open this Mac to the Taskdesk server for \(windowLabel)"
+  let step = title.replacingOccurrences(of: "Taskdesk: ", with: "").trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "?")))
+  let action = step.isEmpty ? "confirm this change" : step.prefix(1).lowercased() + String(step.dropFirst())
+  let reason = info.isEmpty ? action : "\(action)\n\n\(info)"
+  done(authenticate(reason, cancelTitle: "Cancel"))
 }
-let detailLines = info
-  .split(separator: "\n", omittingEmptySubsequences: true)
-  .map { $0.trimmingCharacters(in: .whitespaces) }
-  .filter { !$0.isEmpty }
-  .prefix(4)
-let detail = detailLines.joined(separator: "\n")
-let fullReason = detail.isEmpty ? head : "\(head)\n\n\(detail)"
-let reason = fullReason.count > 420 ? String(fullReason.prefix(419)) + "…" : fullReason
 
-let ctx = LAContext()
-ctx.localizedReason = reason
-ctx.localizedCancelTitle = confirm == nil ? "Deny" : "Cancel"
-var result: (ok: Bool, error: Error?)?
-ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, error in
-  DispatchQueue.main.async { result = (ok, error) }
+// A Mac access grant can cover just this step or every task for a selected duration.
+let alert = NSAlert()
+alert.messageText = title
+alert.informativeText = info.count > 900 ? String(info.prefix(900)) + "…" : info
+alert.addButton(withTitle: "Continue")
+alert.addButton(withTitle: "Deny")
+let row = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 28))
+let label = NSTextField(labelWithString: "Approval lasts")
+label.frame = NSRect(x: 0, y: 4, width: 110, height: 20)
+let popup = NSPopUpButton(frame: NSRect(x: 112, y: 0, width: 180, height: 28), pullsDown: false)
+for w in windows { popup.addItem(withTitle: w.label) }
+popup.selectItem(at: windows.firstIndex { $0.minutes == window } ?? 3)
+row.addSubview(label)
+row.addSubview(popup)
+alert.accessoryView = row
+alert.window.level = .floating
+guard alert.runModal() == .alertFirstButtonReturn else { done(false) }
+
+let choice = windows[max(0, popup.indexOfSelectedItem)]
+let reason = choice.minutes == 0 ? "let the Taskdesk server run this step on this Mac" : "open this Mac to the Taskdesk server for \(choice.label)"
+done(authenticate(reason, cancelTitle: "Cancel"), choice.minutes)
+
+func authenticate(_ reason: String, cancelTitle: String) -> Bool {
+  let ctx = LAContext()
+  ctx.localizedCancelTitle = cancelTitle
+  var result: Bool?
+  ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, _ in
+    DispatchQueue.main.async { result = ok }
+  }
+  while result == nil { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
+  return result == true
 }
-while result == nil { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
-if result?.ok == true { done(true, confirm == nil ? window : nil) }
-done(false)
