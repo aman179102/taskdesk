@@ -376,8 +376,9 @@ export function allowed(method: string, parts: string[]): boolean {
   if (parts[1] === 'passwords') return (parts.length === 2 && method === 'GET') || (parts.length === 4 && method === 'GET' && parts[3] === 'suggestions') || (parts.length === 3 && method === 'POST' && ['vault', 'preview', 'import', 'copy', 'stop-sync', 'rename', 'delete-vault', 'move-many'].includes(parts[2]));
   // Settings › Passwords and keys, the website-logins calls the web makes (routes/sitelogins.ts): connecting a Bitwarden
   // or KeePassXC vault that fills at once (its credential goes straight to the server, checked and kept there), and Your
-  // devices: giving the phone a computer's vaults (the computer approves) and removing a computer (its copies go).
-  if (parts[1] === 'site-logins') return method === 'POST' && ((parts.length === 3 && parts[2] === 'vault') || (parts.length === 4 && ((parts[2] === 'mac' && parts[3] === 'remove') || (parts[2] === 'computer' && parts[3] === 'share'))));
+  // devices: setting a connected computer up (it makes its own key), giving the phone a computer's vaults (the computer
+  // approves) and removing a computer (its copies go).
+  if (parts[1] === 'site-logins') return method === 'POST' && ((parts.length === 3 && (parts[2] === 'vault' || parts[2] === 'computer')) || (parts.length === 4 && ((parts[2] === 'mac' && parts[3] === 'remove') || (parts[2] === 'computer' && parts[3] === 'share'))));
   // Settings › Agent browser › Your Chrome: whether the Chrome extension is connected, Reload and Disconnect (connecting
   // and installing it happen on the computer).
   if (parts[1] === 'chromebridge') return (parts.length === 2 && method === 'GET') || (parts.length === 3 && (parts[2] === 'reload' || parts[2] === 'rotate') && method === 'POST');
