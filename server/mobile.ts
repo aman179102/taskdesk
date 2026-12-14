@@ -365,9 +365,11 @@ export function allowed(method: string, parts: string[]): boolean {
   // "Move to a protected vault…" (a free vault's suggested items into a protected one, routes/passwords.ts move-many)
   // reads the suggestions only, never the item list.
   if (parts[1] === 'passwords') return (parts.length === 2 && method === 'GET') || (parts.length === 4 && method === 'GET' && parts[3] === 'suggestions') || (parts.length === 3 && method === 'POST' && ['vault', 'preview', 'import', 'copy', 'stop-sync', 'rename', 'delete-vault', 'move-many'].includes(parts[2]));
-  // Settings › Agent browser › Your Chrome: whether the Chrome extension is connected, Reload and Disconnect (connecting
-  // and installing it happen on the computer).
-  if (parts[1] === 'chromebridge') return (parts.length === 2 && method === 'GET') || (parts.length === 3 && (parts[2] === 'reload' || parts[2] === 'rotate') && method === 'POST');
+  // Settings › Agent browser › Your Chrome: whether the Chrome extension is connected, Reload and Disconnect, a connect
+  // code for the computer's Chrome, and Developer install / Update & reload, which the person's own paired computer runs
+  // (routes/browser.ts: the person only, never an agent; the computer is the person's own, macchannel.ts connFor).
+  // The tabs and the extension's .zip stay off: the tabs are an agent's call, the file is for the computer itself.
+  if (parts[1] === 'chromebridge') return (parts.length === 2 && method === 'GET') || (parts.length === 3 && ['reload', 'rotate', 'code', 'install'].includes(parts[2]) && method === 'POST');
   // Settings › Your computer › Import from your computer: what the computer has (connectors, keys, memory, rules, git),
   // a fresh scan and the import of the parts the person picked (routes/computerimport.ts).
   if (parts[1] === 'import-computer') return (parts.length === 2 && method === 'GET') || (parts.length === 3 && (parts[2] === 'scan' || parts[2] === 'run') && method === 'POST');

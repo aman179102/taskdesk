@@ -224,7 +224,15 @@ test('Settings parity: the phone reads and changes what the web shows on AI prov
   assert.equal(ok('GET', '/api/chromebridge'), true);
   assert.equal(ok('POST', '/api/chromebridge/reload'), true);
   assert.equal(ok('POST', '/api/chromebridge/rotate'), true);
-  for (const p of ['install', 'code', 'download']) assert.equal(ok('POST', `/api/chromebridge/${p}`), false, p);
+  // A connect code and Developer install / Update & reload on the person's own computer; the .zip and the tabs stay off.
+  assert.equal(ok('POST', '/api/chromebridge/code'), true);
+  assert.equal(ok('POST', '/api/chromebridge/install'), true);
+  assert.equal(ok('GET', '/api/chromebridge/install'), false);
+  assert.equal(ok('GET', '/api/chromebridge/download'), false);
+  assert.equal(ok('POST', '/api/chromebridge/download'), false);
+  assert.equal(ok('GET', '/api/chromebridge/tabs'), false);
+  assert.equal(ok('POST', '/api/chromebridge/tabs/1/share'), false);
+  assert.equal(ok('POST', '/api/chromebridge/install/x'), false);
   assert.equal(ok('GET', '/api/import-computer'), true);
   assert.equal(ok('POST', '/api/import-computer/scan'), true);
   assert.equal(ok('POST', '/api/import-computer/run'), true);
