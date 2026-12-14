@@ -56,9 +56,9 @@ import { splitIssueKey } from "./issuekey.ts";
 import { cronText, Panel, schedTitle } from "./Panel.tsx";
 import { Connectors } from "./Connectors.tsx";
 import { PlacesDialog } from "./Places.tsx";
-import { LINK_EVENT, PREVIEW_LINK, linkChoice, linksInServerBrowser, localhostIsMac, openExternal, openLinkAs, previewable, safeHref, serverBrowserUrl, forgetLinkChoice } from "./links.ts";
+import { APP_LINK, LINK_EVENT, PREVIEW_LINK, linkChoice, linksInServerBrowser, localhostIsMac, openExternal, openLinkAs, previewable, safeHref, serverBrowserUrl, forgetLinkChoice } from "./links.ts";
 import { LinkChoicePopup } from "./LinkChoice.tsx";
-import { ArtifactPane, DEV_RESTART, ELEMENT_PICK, PREVIEW_FULL, PREVIEW_SHOT } from "./Artifact.tsx";
+import { ArtifactPane, outsideFramed, DEV_RESTART, ELEMENT_PICK, PREVIEW_FULL, PREVIEW_SHOT } from "./Artifact.tsx";
 import { isFilePreview } from "./framehost.ts";
 import { routeLink, shareLink } from "./netlinks.ts";
 import { Dividers, resetWidths } from "./Dividers.tsx";
@@ -232,6 +232,8 @@ const HireBot = lazyPage(() => import("./HireBot.tsx").then((m) => m.HireBot));
 
 /** The service says my settings changed (a `settings` message over the WebSocket): read them again. */
 const SETTINGS_EVENT = "taskdesk:settings";
+/** Read who I am again (`/api/me`): a name changed, or the server said so. */
+const ME_EVENT = "taskdesk:me";
 
 // A view is where a task shows. Status is the service's; a reminder or a workflow waiting for its next run hides a task from Needs you.
 const inElectron = navigator.userAgent.includes("Electron");
@@ -408,9 +410,11 @@ export function App() {
     return () => clearInterval(t);
   }, []);
   // ?task=<id>: open on that task (the Mac app's private window after New task › Private).
+  const openedTaskUrl = useRef(false);
   const [selected, setSelected] = useState<string | null>(() => {
     const q = new URLSearchParams(location.search).get("task");
     if (q) {
+      openedTaskUrl.current = true;
       history.replaceState(null, "", location.pathname + location.hash);
       return q;
     }
@@ -665,18 +669,27 @@ export function App() {
   const changeLanguageRef = useRef(changeLanguage);
   changeLanguageRef.current = changeLanguage;
   useEffect(() => {
-    api.settings().then(
-      (s) => {
-        setAppsClosed(s.appsBoxClosed === true);
-        setOnboardedAt(s.onboardedAt ?? null);
-        // The person's time zone for their scheduled jobs ("Every day 9:00" is 9:00 here, server/cronzone.ts).
-        const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-        if (tz && s.timeZone !== tz) api.setTimeZone(tz).catch(() => {});
-      },
-      () => {},
-    );
+    const load = () =>
+      api.settings().then(
+        (s) => {
+          setAppsClosed(s.appsBoxClosed === true);
+          setOnboardedAt(s.onboardedAt ?? null);
+          // The person's time zone for their scheduled jobs ("Every day 9:00" is 9:00 here, server/cronzone.ts).
+          const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+          if (tz && s.timeZone !== tz) api.setTimeZone(tz).catch(() => {});
+        },
+        () => {},
+      );
+    load();
+    // Again when they change and after every (re)connect (the WebSocket's onopen sends SETTINGS_EVENT).
+    window.addEventListener(SETTINGS_EVENT, load);
+    return () => window.removeEventListener(SETTINGS_EVENT, load);
   }, []);
   const firstStart = useRef(false);
+  // Whether this is the first start is known only once the settings are read. The tour waits for it: a reload on
+  // #/welcome (the app's own reload for a new version, ⌘R) would otherwise open the tour from ⌘K, its practice, and
+  // that would be kept over the place of the first-start tour (web/tourresume.ts).
+  const [startKnown, setStartKnown] = useState(false);
   // Keep awake (⇧W): the Mac does not sleep, lid closed too, while a task is in Working.
   const [keepAwake, setKeepAwake] = useState(true);
   // Below keep awake: also for the server's sessions here, and for computer use (a lease, server/awakelease.ts).
@@ -801,16 +814,49 @@ export function App() {
     setFeature(routeFeature, true);
   }, [server, featuresLoaded, routeFeature, routeFeatureOn]); // eslint-disable-line react-hooks/exhaustive-deps
   // Multiplayer (people.json on a shared server): who I am and the other people. Single-user: nothing changes.
+  // Read again at every (re)connect and retried until it answers: a start or reload during a server restart (a deploy)
+  // must not leave the app in single-user mode (no Mine / Everyone, no owners) until the next app restart.
   const [me, setMeState] = useState<Me | null>(null);
-  useEffect(() => {
-    api
-      .me()
-      .then((m) => {
-        setMe(m);
-        setMeState(m);
-      })
-      .catch(() => {});
+  const meRef = useRef<Me | null>(null);
+  const loadMe = useCallback(() => {
+    let tries = 0;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let stopped = false;
+    const run = () => {
+      api
+        .me()
+        .then((m) => {
+          if (stopped) return;
+          // A shared server does not turn single-user: an answer without a person there is a passing glitch, keep who I am.
+          if (meRef.current?.multiplayer && !m.multiplayer) return;
+          meRef.current = m;
+          setMe(m);
+          setMeState(m);
+        })
+        .catch(() => {
+          if (!stopped && tries++ < 20) timer = setTimeout(run, Math.min(30_000, 1000 * 2 ** Math.min(tries, 5)));
+        });
+    };
+    run();
+    return () => {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+    };
   }, []);
+  useEffect(() => {
+    let stop = loadMe();
+    const again = () => {
+      stop();
+      stop = loadMe();
+    };
+    window.addEventListener("taskdesk:connected", again);
+    window.addEventListener(ME_EVENT, again);
+    return () => {
+      stop();
+      window.removeEventListener("taskdesk:connected", again);
+      window.removeEventListener(ME_EVENT, again);
+    };
+  }, [loadMe]);
   const mp = !!me?.multiplayer && isMultiplayer();
   // One Active tab (default): Needs you on top, Working below it, then Archive. The person's setting "Working as its own
   // tab" (`workingChip`, the same one the phones use) brings back Needs you and Working as two tabs.
@@ -899,10 +945,14 @@ export function App() {
   }, []);
   useEffect(() => {
     if (!mp) return;
-    api
-      .loginsSummary()
-      .then((r) => setBrokenLogins(r.broken))
-      .catch(() => {});
+    const load = () =>
+      api
+        .loginsSummary()
+        .then((r) => setBrokenLogins(r.broken))
+        .catch(() => {});
+    load();
+    window.addEventListener("taskdesk:connected", load);
+    return () => window.removeEventListener("taskdesk:connected", load);
   }, [mp]);
   // The one "needs you" count of Passwords, Secrets and Connectors (server/routes/secrets.ts needsOf: each thing once),
   // read again when keys or logins change.
@@ -924,13 +974,17 @@ export function App() {
     return () => window.removeEventListener(OPEN_PASSWORDS, on);
   }, []);
   // The person's settings, read at start and again whenever the service says they changed (`settings` over the WebSocket).
+  const settingsRead = useRef(false);
   const loadSettings = useCallback((first: boolean) => {
     api
       .settings()
       .then((s) => {
-        if (first) {
+        // The first load that works decides the welcome tour, also when the very first one failed (a restart).
+        if (first || !settingsRead.current) {
+          settingsRead.current = true;
           firstStart.current = !s.onboardedAt;
           if (!s.onboardedAt) setTour(true);
+          setStartKnown(true);
         }
         setKeepAwake(s.keepAwake);
         setAwakeFor({ awakeServer: s.awakeServer !== false, awakeComputerUse: s.awakeComputerUse !== false });
@@ -952,7 +1006,9 @@ export function App() {
         // The UI language is the person's own (server); localStorage only makes the first paint right.
         if (s.language) setLang(langOf(s.language));
       })
-      .catch(() => {});
+      .catch(() => {
+        if (first) setStartKnown(true);
+      });
   }, []);
   useEffect(() => loadSettings(true), [loadSettings]);
   useEffect(() => {
@@ -980,7 +1036,7 @@ export function App() {
   // Phone width: one page at a time, like the iPhone app. The list (Tasks or To-dos) with a bottom bar, or the open
   // task's chat with a back chevron. `phoneChat`: the chat (or New task) is the page on screen.
   const phone = useMedia("(max-width: 700px)");
-  const [phoneChat, setPhoneChat] = useState(false);
+  const [phoneChat, setPhoneChat] = useState(() => openedTaskUrl.current);
   const [phoneTab, setPhoneTab] = useState<"tasks" | "todos">("tasks");
   const models = useModels();
   // A short note at the bottom; `undo`: it gets an Undo button (the same as Z) and stays a little longer.
@@ -1161,7 +1217,7 @@ export function App() {
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
   }, [composing, selected, openComposer]);
-  // A task just started from New task opens with the reply box open and focused, so the next message can follow at once.
+  // A task just started from New task or a newly opened side chat opens with the reply box open and focused.
   const openOnSelect = useRef<string | null>(null);
   useEffect(() => {
     if (selected && openOnSelect.current === selected) {
@@ -1452,6 +1508,17 @@ export function App() {
         setUpdHidden(false);
       }
       setUpdFeed(p);
+    });
+  }, []);
+  // The desktop app saves a download straight into Downloads (electron/downloads.cjs, no Save dialog): say where it went.
+  useEffect(() => {
+    type Done = { state?: string; name?: string; folder?: string };
+    const on = (window as Window & { taskdeskApp?: { onDownloadDone?: (cb: (d: Done) => void) => () => void } }).taskdeskApp?.onDownloadDone;
+    if (!on) return;
+    return on((d) => {
+      if (!d?.name) return;
+      if (d.state === "completed") flashRef.current(tr("Saved to {folder}: {name}", { folder: d.folder || "Downloads", name: d.name }));
+      else if (d.state === "interrupted") flashRef.current(tr("Download failed: {name}", { name: d.name }));
     });
   }, []);
   const [srvAsked, setSrvAsked] = useState<number>(() => {
@@ -2322,6 +2389,9 @@ export function App() {
         document.body.classList.remove("view-only");
         // Changes made while the connection was down (a restart) sent no live message: read the Inbox again.
         window.dispatchEvent(new Event(INBOX_EVENT));
+        // The same for everything read once at start (settings, feature switches, keys): a start or reload while the
+        // service restarted (a deploy) left them at their defaults until the app restarted.
+        window.dispatchEvent(new Event(SETTINGS_EVENT));
         setConnected(true);
         window.dispatchEvent(new Event("taskdesk:connected"));
         api.system().then(setSys).catch(() => {});
@@ -2399,13 +2469,7 @@ export function App() {
           window.dispatchEvent(new Event(TODOS_EVENT));
         } else if (msg.type === "me") {
           // A name changed (the welcome tour, Settings › Updates and system, the move from the computer): the corner follows at once.
-          api
-            .me()
-            .then((m) => {
-              setMe(m);
-              setMeState(m);
-            })
-            .catch(() => {});
+          window.dispatchEvent(new Event(ME_EVENT));
         } else if (msg.type === "setup-items") {
           // The setup checklist changed: a mark, a skip, or the setup agent ticked an item (routes/setup.ts).
           window.dispatchEvent(new Event(SETUP_ITEMS_EVENT));
@@ -3381,6 +3445,7 @@ export function App() {
       record(tr("Opened a side chat"), () => api.action(r.task.id, "archive"));
       setTasks((l) => (l.some((x) => x.id === r.task.id) ? l : [r.task, ...l]));
       setEvents((all) => (all[r.task.id] ? all : { ...all, [r.task.id]: [] }));
+      openOnSelect.current = r.task.id;
       setSelected(r.task.id);
       setPhoneChat(true);
     } catch (e) {
@@ -3707,12 +3772,20 @@ export function App() {
       const t = openTaskRef.current;
       const tk = t ? tasksRef.current.find((x) => x.id === t) : undefined;
       if (!tk || tk.incognito || (tk.place && tk.place !== "mac")) return;
-      const hit = chatPath((e as CustomEvent<OpenFileDetail>).detail.text, tk.cwd);
+      const { text, copied } = (e as CustomEvent<OpenFileDetail>).detail;
+      const hit = chatPath(text, tk.cwd);
       if (!hit) return;
       e.preventDefault();
-      const tab = instanceOf(tk.id, "files");
-      openInFiles(instKey(tk.id, tab), hit.path, hit.line);
-      openTool(tab);
+      // Only a file the folder really has opens: `task.id` or `example.com` look like file names too, and copy.
+      api.files(tk.id, hit.path).then(
+        (f) => {
+          if (f.kind !== "file") return copied();
+          const tab = instanceOf(tk.id, "files");
+          openInFiles(instKey(tk.id, tab), hit.path, hit.line);
+          openTool(tab);
+        },
+        () => copied(),
+      );
     };
     window.addEventListener(OPEN_FILE_EVENT, on);
     return () => window.removeEventListener(OPEN_FILE_EVENT, on);
@@ -3820,9 +3893,15 @@ export function App() {
   /** The panel's × at the right: the column goes, its tabs come back with the next open (+, a tool's key). */
   const hideTaskPanel = useCallback(() => {
     const t = openTaskRef.current;
-    if (t) changePanel(t, hidePanel);
+    if (t) {
+      // A panel with no tab of the task's own that shows only the docked browser (it shows on every task): hiding the
+      // task's panel alone changed nothing on screen, so the × closes (parks) the browser too.
+      const own = (panelAllRef.current.get(t) ?? panelDefault(t)).tabs.filter((id) => toolThereRef.current(id));
+      if (!own.length) setBrowserOpen(null);
+      changePanel(t, hidePanel);
+    }
     setLauncher(false);
-  }, [changePanel]);
+  }, [changePanel, panelDefault]);
   /** + (and ⌘K): the launcher. A closed panel opens first, with its tabs or, without any, the launcher in its middle. */
   const openLauncher = useCallback(() => {
     const t = openTaskRef.current;
@@ -5424,9 +5503,9 @@ export function App() {
     return () => window.removeEventListener("taskdesk:browser", on);
   }, []);
   // Server mode: a link of a task that runs on the server opens where the person chose (links.ts `linkChoice`: the
-  // server browser or this device); without a remembered choice a click asks in the same popup as a card's link chip,
-  // and ⌥-click always asks. ⌘, Ctrl, ⇧ or the middle button open it on this device. The number keys and the link
-  // picker come as LINK_EVENT.
+  // server browser, this device or, in the desktop app, the preview); without a remembered choice a click asks in the
+  // same popup as a card's link chip, and ⌥-click always asks. ⌘, Ctrl, ⇧ or the middle button open it on this
+  // device. The number keys and the link picker come as LINK_EVENT.
   const linksToServer = linksInServerBrowser(server, task, !!task && isMine(task));
   const linksToServerRef = useRef(linksToServer);
   linksToServerRef.current = linksToServer;
@@ -5462,6 +5541,30 @@ export function App() {
   };
   const previewHereRef = useRef(previewHere);
   previewHereRef.current = previewHere;
+  // "Preview" (links.ts `openLinkAs` 'app'): the link opens in the preview next to the open task's chat. The desktop
+  // app's webview shows any site; a browser's iframe shows only sites that allow framing. Without an open task it is
+  // not taken and the link opens in a new tab. Server mode in a browser: a site that refuses frames goes straight to
+  // the server browser in the panel (server/framecheck.ts), so no empty preview is left behind.
+  const appLinkHere = (url: string) => {
+    if (!task) return false;
+    if (server && outsideFramed(url)) {
+      const id = task.id;
+      void api
+        .frameCheck(url)
+        .then((r) => r.ok, () => false)
+        .then((ok) => {
+          if (!ok) return setBrowserOpen({ url, seq: Date.now() });
+          setBrowserOpen(null);
+          setPreviewFor(id, { label: "", url });
+        });
+      return true;
+    }
+    setBrowserOpen(null);
+    setPreviewFor(task.id, { label: "", url });
+    return true;
+  };
+  const appLinkRef = useRef(appLinkHere);
+  appLinkRef.current = appLinkHere;
   useEffect(() => {
     const inServer = (href: string | null | undefined) => (linksToServerRef.current ? serverBrowserUrl(href, location.origin) : null);
     const show = (url: string) => setBrowserOpen({ url, seq: Date.now() });
@@ -5491,13 +5594,18 @@ export function App() {
       const l = (e as CustomEvent<Link>).detail;
       if (previewHereRef.current(l.label, l.url)) e.preventDefault();
     };
+    const onApp = (e: Event) => {
+      if (appLinkRef.current((e as CustomEvent<string>).detail)) e.preventDefault();
+    };
     document.addEventListener("click", onClick);
     window.addEventListener(LINK_EVENT, onLink);
     window.addEventListener(PREVIEW_LINK, onPreview);
+    window.addEventListener(APP_LINK, onApp);
     return () => {
       document.removeEventListener("click", onClick);
       window.removeEventListener(LINK_EVENT, onLink);
       window.removeEventListener(PREVIEW_LINK, onPreview);
+      window.removeEventListener(APP_LINK, onApp);
     };
   }, []);
   // The Mac app's menu sends its commands here.
@@ -5771,6 +5879,8 @@ export function App() {
         e.preventDefault();
         fn();
       };
+      // Resolve B here after the G sequences so the stack's Overview does not swallow G B.
+      const stackOverview = sk === "b" ? document.querySelector<HTMLButtonElement>(".stack-overview-toggle") : null;
       // ⇧1–9 ticks an option or next step of the newest card, ⇧↵ sends the ticked ones together (Chat.tsx usePicks).
       // By key position (e.code). Where ⇧7 types "/" (German and other layouts), "/" opens the search first: option 7 is a click there.
       // ⌥1–9 asks the agent to explain an option or next step of the newest card, without picking it (Chat.tsx ExplainBtn).
@@ -5821,11 +5931,12 @@ export function App() {
       else if ((k === "r" || e.key === "Enter") && task && !LIST_PAGES.has(routeRef.current.page)) act(openComposer);
       else if (k === "e") act(() => void archive());
       else if (k === "q" && task) act(() => window.dispatchEvent(new Event("taskdesk:ask")));
+      else if (stackOverview?.getClientRects().length) act(() => stackOverview.click());
       else if (k === "a" && task) act(() => window.dispatchEvent(new Event(QUOTE_MSG)));
       else if (k === "z") act(() => void undo());
       else if (e.shiftKey && (e.key === "ArrowLeft" || e.key === "ArrowRight") && sideTabs.length) act(() => stepSideChat(e.key === "ArrowLeft" ? -1 : 1));
       else if (k === "n" && mainTask && !creating) act(() => void newSideChat());
-      else if (e.key === "ArrowRight" && toastRef.current?.next) act(toastNext);
+      else if (e.key === "ArrowRight" && toastRef.current?.next && !document.querySelector(".stack-card")?.getClientRects().length) act(toastNext);
       else if (k === "h" && task && task.status !== "archived")
         act(() => !denied(task, "remind") && setRemind(true));
       else if (sk === "O" && mp) act(toggleOnlyMine);
@@ -6667,6 +6778,7 @@ export function App() {
       onRetryUnsent={(evId) => void retryUnsent(task.id, evId).catch((e: Error) => !(e instanceof KeptUnsent) && flash(tr("Not sent: {error}", { error: e.message })))}
       onDiscardUnsent={(evId) => discardUnsent(task.id, evId)}
       onArchive={() => void archive()}
+      onUndo={() => void undo()}
       onBack={phone ? () => setPhoneChat(false) : undefined}
       onNext={(i, note) => void pickNext(i, note)}
       onPick={pick}
@@ -6828,6 +6940,8 @@ export function App() {
   ) : designPage ? (
     <DesignGallery onBack={() => closePage("design")} />
   ) : null;
+  const stackOwnsArrows = !!(toast?.next && task && !creating && !pageView && !(botsBoard && botsShown) && (!phone || phoneChat) &&
+    dockOf(events[task.id] ?? [], task.status !== "archived", myId()).stack);
   const sideHere = todosShown && !pageView;
   const sideSplit = sideHere;
   // The right panel: not beside a page (Later, Scheduled, a Bot's settings, …), which takes the chat's place.
@@ -6919,6 +7033,20 @@ export function App() {
       sections={settingsSections}
       section={settingsId}
       onSection={setSettings}
+      onPreload={(id) => {
+        if (id === "voice") VoicePage.preload();
+        else if (id === "accounts" || id === "providers") ModelsPage.preload();
+        else if (id === "memory") MemoryPage.preload();
+        else if (id === "usage") UsagePage.preload();
+        else if (id === "passwords") PasswordsPage.preload();
+        else if (id === "secrets") SecretsPage.preload();
+        else if (id === "browser") AgentBrowserPage.preload();
+        else if (id === "browser-sites") BrowserSitesPage.preload();
+        else if (id === "webhooks") WebhooksPane.preload();
+        else if (id === "places" || id === "network") EnvironmentsPage.preload();
+        else if (id === "phone") PairPhone.preload();
+        else if (id === "import") ImportSessions.preload();
+      }}
       onClose={closeSettings}
       ctx={searchCtx}
       jump={settingJump}
@@ -7744,7 +7872,7 @@ export function App() {
           onGithub={openGithubTask}
         />
       )}
-      {tour && (
+      {tour && startKnown && (
         <Onboarding
           firstRun={firstStart.current}
           onFinish={(then, task) => {
@@ -7849,7 +7977,13 @@ export function App() {
         }}
       />
       <ClipToast flash={flash} />
-      {toast && <Toast toast={toast} onUndo={() => { setToast(null); void undo(); }} onOpen={toastOpen} onNext={toastNext} />}
+      {toast && <Toast
+        toast={toast}
+        nextShortcut={!stackOwnsArrows}
+        onUndo={() => { setToast(null); void undo(); }}
+        onOpen={toastOpen}
+        onNext={toastNext}
+      />}
       {updFeed && !updHidden && !(updateReady && updFeed.phase !== "failed") && (
         <UpdatePanel
           feed={updFeed}
